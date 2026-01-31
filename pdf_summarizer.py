@@ -175,6 +175,7 @@ def summarize(
         python pdf_summarizer.py summarize book.pdf -s 1 -e 20 -p my-aws-profile
     """
     from langchain_aws import ChatBedrock
+    from botocore.config import Config
 
     # Open PDF
     console.print(f"[cyan]Opening:[/cyan] {pdf_file}")
@@ -199,20 +200,33 @@ def summarize(
     word_count = len(text.split())
     console.print(f"[cyan]Extracted:[/cyan] {word_count:,} words")
 
-    # Truncate if too long (Claude 3.5 Sonnet supports 200K context)
-    max_chars = 150000  # ~37K tokens, safe limit
+    # Truncate if too long
+    # Claude models support very large contexts (200K-1M tokens depending on model/API)
+    # 1 token ≈ 4 chars
+    # Setting high limit - Bedrock will error if exceeded, which is more informative than silent truncation
+    max_chars = 3200000  # ~800K tokens - attempt to use extended context
     if len(text) > max_chars:
         text = text[:max_chars]
-        console.print(f"[yellow]Warning:[/yellow] Text truncated to {max_chars} chars")
+        console.print(f"[yellow]Warning:[/yellow] Text truncated to {max_chars:,} chars (~{max_chars//4:,} tokens)")
+
+    console.print(f"[cyan]Input size:[/cyan] ~{len(text)//4:,} tokens")
 
     # Initialize LLM with optimized parameters
     console.print(f"[cyan]Using model:[/cyan] {model}")
     console.print(f"[cyan]AWS profile:[/cyan] {profile}")
 
+    # Configure longer timeout for large requests (default is 60s, which is too short)
+    bedrock_config = Config(
+        read_timeout=600,  # 10 minutes - Opus with large context can take a while
+        connect_timeout=10,
+        retries={"max_attempts": 2}
+    )
+
     llm = ChatBedrock(
         model_id=MODELS[model],
         region_name=region,
         credentials_profile_name=profile,
+        config=bedrock_config,
         model_kwargs={
             # "temperature": 0.2,      # Low for factual summarization
             "max_tokens": 64000,      # Longer summaries
@@ -223,7 +237,7 @@ def summarize(
     # Create prompt
     chapter_title = title or f"Pages {start}-{end}"
 
-    prompt = f"""You are an expert at summarizing books. Summarize this section comprehensively but concisely.
+    prompt = f"""You are an expert at creating detailed, comprehensive book summaries. Your goal is to capture ALL important information from this section - be thorough and exhaustive. Do NOT be brief or concise. Provide as much detail as possible.
 
 ## {chapter_title}
 
@@ -231,23 +245,57 @@ def summarize(
 
 ---
 
-Provide a well-structured summary:
+Create an extremely detailed and comprehensive summary. Be thorough - capture every important concept, argument, example, and detail. Length is encouraged.
 
-### Summary
-A clear overview of this section (2-3 paragraphs).
+### Executive Summary
+Provide a detailed overview of this section (4-6 paragraphs minimum). Cover the main themes, the author's purpose, the progression of ideas, and how this section fits into the broader work.
 
-### Key Points
-- Main ideas and arguments
-- Important concepts or terms introduced
-- Use bullet points
+### Main Arguments & Themes
+For each major argument or theme in this section:
+- State the argument/theme clearly
+- Explain the reasoning and logic behind it
+- Describe how the author develops and supports it
+- Note any nuances or qualifications the author makes
 
-### Notable Details
-- Specific examples, data, or case studies mentioned
-- Important quotes if any
+### Key Concepts & Terminology
+For each important concept or term introduced:
+- Define it precisely as the author presents it
+- Explain its significance in the context of the chapter
+- Note how it relates to other concepts
+- Include any examples the author uses to illustrate it
 
-### Takeaways
-- Key lessons or insights
-- How this connects to the broader context
+### Detailed Content Breakdown
+Go through the section systematically and summarize each major part/subsection in detail. Capture:
+- The specific points made
+- The evidence or reasoning provided
+- Any examples, anecdotes, or case studies
+- Data, statistics, or research cited
+- Comparisons or contrasts drawn
+
+### Examples & Evidence
+List and describe ALL specific examples, case studies, stories, data points, research findings, or evidence the author presents:
+- What is the example/evidence?
+- What point does it support?
+- What details are provided?
+
+### Notable Quotes & Passages
+Include significant quotes or memorable passages that capture key ideas (with brief context for each).
+
+### Connections & Implications
+- How does this section connect to previous content?
+- What foundations does it lay for later sections?
+- What are the broader implications of the ideas presented?
+- How do the ideas relate to real-world applications?
+
+### Critical Analysis
+- What are the strengths of the author's arguments?
+- Are there any limitations, assumptions, or potential counterarguments?
+- What questions does this section raise?
+
+### Key Takeaways
+Provide a comprehensive list of the most important lessons, insights, and actionable points from this section.
+
+Remember: Be as detailed and thorough as possible. Capture nuance. Do not abbreviate or summarize too briefly. The goal is a comprehensive reference that captures the full richness of the original text.
 """
 
     # Get summary
@@ -257,8 +305,56 @@ A clear overview of this section (2-3 paragraphs).
         response = llm.invoke(prompt)
         summary = response.content
 
+    # Extract token usage from LangChain Bedrock response
+    input_tokens = "N/A"
+    output_tokens = "N/A"
+
+    # Check usage_metadata (newer LangChain versions)
+    if hasattr(response, "usage_metadata") and response.usage_metadata:
+        um = response.usage_metadata
+        input_tokens = getattr(um, "input_tokens", None) or um.get("input_tokens") if isinstance(um, dict) else None
+        output_tokens = getattr(um, "output_tokens", None) or um.get("output_tokens") if isinstance(um, dict) else None
+
+    # Check response_metadata.usage (Bedrock format)
+    if input_tokens is None or input_tokens == "N/A":
+        rm = response.response_metadata
+        usage = rm.get("usage", {})
+        input_tokens = usage.get("input_tokens") or usage.get("prompt_tokens")
+        output_tokens = usage.get("output_tokens") or usage.get("completion_tokens")
+
+        # Also check top-level keys
+        if not input_tokens:
+            input_tokens = rm.get("inputTokenCount") or rm.get("input_tokens")
+        if not output_tokens:
+            output_tokens = rm.get("outputTokenCount") or rm.get("output_tokens")
+
+    # Final fallback - estimate from text length
+    if not input_tokens:
+        input_tokens = len(text) // 4  # Rough estimate: 1 token ≈ 4 chars
+    if not output_tokens:
+        output_tokens = len(summary) // 4
+
+    # Format token counts
+    input_tokens_str = f"{input_tokens:,}" if isinstance(input_tokens, int) else str(input_tokens)
+    output_tokens_str = f"{output_tokens:,}" if isinstance(output_tokens, int) else str(output_tokens)
+
+    # Build stats section
+    stats = f"""---
+
+## Summary Statistics
+
+| Metric | Value |
+|--------|-------|
+| **Source File** | `{Path(pdf_file).name}` |
+| **Pages Summarized** | {start}-{end} ({end - start + 1} pages) |
+| **Words in Source** | {word_count:,} |
+| **Model** | {model} |
+| **Input Tokens** | {input_tokens_str} |
+| **Output Tokens** | {output_tokens_str} |
+"""
+
     # Output
-    result = f"# {chapter_title}\n\n*Pages {start}-{end}*\n\n{summary}"
+    result = f"# {chapter_title}\n\n*Pages {start}-{end}*\n\n{summary}\n\n{stats}"
 
     if output:
         with open(output, 'w') as f:
