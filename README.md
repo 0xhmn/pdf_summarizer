@@ -53,3 +53,7 @@ python pdf_summarizer.py summarize book.pdf -s 1 -e 20 -o summary.md
 # Use different model and AWS profile
 python pdf_summarizer.py summarize book.pdf -s 1 -e 20 -m sonnet-4.5 -p work
 ```
+
+/Users/yarhooma/Zotero/storage/9YCQK74J/Kleppmann and Riccomini - 2026 - Designing data-intensive applications the big ideas behind reliable, scalable, and maintainable sys.pdf
+
+python pdf_summarizer.py summarize '/Users/yarhooma/Zotero/storage/9YCQK74J/Kleppmann and Riccomini - 2026 - Designing data-intensive applications the big ideas behind reliable, scalable, and maintainable sys.pdf' -s 1 -e 31

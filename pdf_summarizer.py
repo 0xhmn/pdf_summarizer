@@ -1,115 +1,71 @@
 #!/usr/bin/env python3
 """Simple PDF Summarizer using AWS Bedrock."""
 
+from pathlib import Path
+from typing import Optional
+
 import click
 import fitz  # pymupdf
-from pathlib import Path
 from rich.console import Console
 from rich.panel import Panel
 
 console = Console()
 
-
-"""
-PDF Book Summarizer using AWS Bedrock
-=====================================
-
-A command-line tool to summarize PDF book chapters using Claude models on AWS Bedrock.
-
-Installation
-------------
-    pip install langchain langchain-aws pymupdf click rich
-
-AWS Setup
----------
-    1. Configure AWS credentials:
-        $ aws configure --profile default
-
-    2. Enable Claude models in AWS Bedrock Console:
-        - Go to AWS Console → Amazon Bedrock → Model access
-        - Enable "Anthropic Claude Sonnet 4" (or other models)
-
-Usage
------
-    Get PDF info (page count):
-        $ python pdf_summarizer.py info book.pdf
-
-    Summarize pages:
-        $ python pdf_summarizer.py summarize book.pdf -s 1 -e 20
-
-Examples
---------
-    Get PDF information:
-        $ python pdf_summarizer.py info book.pdf
-        $ python pdf_summarizer.py info /path/to/my_book.pdf
-        $ python pdf_summarizer.py info "Book With Spaces.pdf"
-
-    Basic summarization:
-        $ python pdf_summarizer.py summarize book.pdf -s 1 -e 20
-
-    With chapter title:
-        $ python pdf_summarizer.py summarize book.pdf -s 1 -e 20 -t "Introduction"
-
-    Save to file:
-        $ python pdf_summarizer.py summarize book.pdf -s 1 -e 20 -o summary.md
-
-    Use specific AWS profile:
-        $ python pdf_summarizer.py summarize book.pdf -s 1 -e 20 -p work
-
-    Use different model:
-        $ python pdf_summarizer.py summarize book.pdf -s 1 -e 20 -m opus-4
-
-    Use different region:
-        $ python pdf_summarizer.py summarize book.pdf -s 1 -e 20 -r us-west-2
-
-    Combine multiple options:
-        $ python pdf_summarizer.py summarize book.pdf \\
-            -s 21 -e 50 \\
-            -t "Chapter 1: Getting Started" \\
-            -o chapter1.md \\
-            -m sonnet-4 \\
-            -p default \\
-            -r us-east-1
-
-Typical Workflow
-----------------
-    1. First, check how many pages the book has:
-        $ python pdf_summarizer.py info book.pdf
-        # Output: Total Pages: 400
-
-    2. Then summarize each chapter by page range:
-        $ python pdf_summarizer.py summarize book.pdf -s 1 -e 20 -t "Intro" -o ch00.md
-        $ python pdf_summarizer.py summarize book.pdf -s 21 -e 50 -t "Chapter 1" -o ch01.md
-        $ python pdf_summarizer.py summarize book.pdf -s 51 -e 80 -t "Chapter 2" -o ch02.md
-
-Summarizing Multiple Chapters
------------------------------
-    Using a bash loop:
-        $ for chapter in "1-20:Intro" "21-50:Ch1" "51-80:Ch2"; do
-            IFS=':' read -r pages title <<< "$chapter"
-            IFS='-' read -r start end <<< "$pages"
-            python pdf_summarizer.py summarize book.pdf -s $start -e $end -t "$title" -o "${title}.md"
-        done
-
-    Append to single file:
-        $ python pdf_summarizer.py summarize book.pdf -s 1 -e 20 -t "Intro" >> full_summary.md
-        $ python pdf_summarizer.py summarize book.pdf -s 21 -e 50 -t "Ch1" >> full_summary.md
-
-Help Commands
--------------
-    $ python pdf_summarizer.py --help
-    $ python pdf_summarizer.py info --help
-    $ python pdf_summarizer.py summarize --help
-
-License
--------
-    MIT License
-"""
-
 MODELS = {
-    "opus-4.5": "global.anthropic.claude-opus-4-5-20251101-v1:0",
-    "sonnet-4.5": "global.anthropic.claude-sonnet-4-5-20250929-v1:0",
+    "opus-4.8": "us.anthropic.claude-opus-4-8"
 }
+
+
+def _content_to_text(content) -> str:
+    """Normalize a LangChain message content (str or list of blocks) to plain text."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict):
+                # Text blocks look like {"type": "text", "text": "..."}; skip non-text.
+                if block.get("type", "text") == "text" and "text" in block:
+                    parts.append(block["text"])
+        return "".join(parts)
+    return str(content)
+
+
+def _extract_token_usage(response):
+    """Pull (input_tokens, output_tokens) out of a LangChain Bedrock response.
+
+    Returns (None, None) when usage data is unavailable.
+    """
+    # usage_metadata (newer LangChain) — may be a dict or an object.
+    um = getattr(response, "usage_metadata", None)
+    if um:
+        if isinstance(um, dict):
+            input_tokens = um.get("input_tokens")
+            output_tokens = um.get("output_tokens")
+        else:
+            input_tokens = getattr(um, "input_tokens", None)
+            output_tokens = getattr(um, "output_tokens", None)
+        if input_tokens or output_tokens:
+            return input_tokens, output_tokens
+
+    # response_metadata.usage (Bedrock format) and top-level fallbacks.
+    rm = getattr(response, "response_metadata", None) or {}
+    usage = rm.get("usage", {})
+    input_tokens = (
+        usage.get("input_tokens")
+        or usage.get("prompt_tokens")
+        or rm.get("inputTokenCount")
+        or rm.get("input_tokens")
+    )
+    output_tokens = (
+        usage.get("output_tokens")
+        or usage.get("completion_tokens")
+        or rm.get("outputTokenCount")
+        or rm.get("output_tokens")
+    )
+    return input_tokens, output_tokens
 
 
 @click.group()
@@ -126,18 +82,24 @@ def info(pdf_file: str):
 
     Example: python pdf_summarizer.py info book.pdf
     """
-    doc = fitz.open(pdf_file)
+    try:
+        doc = fitz.open(pdf_file)
+    except Exception as exc:
+        console.print(f"[red]Error:[/red] Could not open PDF: {exc}")
+        raise SystemExit(1)
 
-    console.print(Panel.fit(
-        f"[bold]PDF Information[/bold]\n\n"
-        f"[cyan]File:[/cyan] {pdf_file}\n"
-        f"[cyan]Total Pages:[/cyan] {len(doc)}\n"
-        f"[cyan]Title:[/cyan] {doc.metadata.get('title', 'N/A')}\n"
-        f"[cyan]Author:[/cyan] {doc.metadata.get('author', 'N/A')}",
-        border_style="blue"
-    ))
-
-    doc.close()
+    try:
+        metadata = doc.metadata or {}
+        console.print(Panel.fit(
+            f"[bold]PDF Information[/bold]\n\n"
+            f"[cyan]File:[/cyan] {pdf_file}\n"
+            f"[cyan]Total Pages:[/cyan] {len(doc)}\n"
+            f"[cyan]Title:[/cyan] {metadata.get('title') or 'N/A'}\n"
+            f"[cyan]Author:[/cyan] {metadata.get('author') or 'N/A'}",
+            border_style="blue"
+        ))
+    finally:
+        doc.close()
 
 
 @cli.command()
@@ -148,9 +110,9 @@ def info(pdf_file: str):
 @click.option('-o', '--output', type=click.Path(), default=None, help='Output file (default: stdout)')
 @click.option(
     '-m', '--model',
-    type=click.Choice(['opus-4.5', 'sonnet-4.5']),
-    default='opus-4.5',
-    help='Model to use (default: opus-4.5)'
+    type=click.Choice(['opus-4.8', 'opus-4.5', 'sonnet-4.5']),
+    default='opus-4.8',
+    help='Model to use (default: opus-4.8)'
 )
 @click.option('-r', '--region', type=str, default='us-east-1', help='AWS region')
 @click.option('-p', '--profile', type=str, default='default', help='AWS profile name')
@@ -158,8 +120,8 @@ def summarize(
     pdf_file: str,
     start: int,
     end: int,
-    title: str,
-    output: str,
+    title: Optional[str],
+    output: Optional[str],
     model: str,
     region: str,
     profile: str
@@ -179,23 +141,29 @@ def summarize(
 
     # Open PDF
     console.print(f"[cyan]Opening:[/cyan] {pdf_file}")
-    doc = fitz.open(pdf_file)
-    total_pages = len(doc)
+    try:
+        doc = fitz.open(pdf_file)
+    except Exception as exc:
+        console.print(f"[red]Error:[/red] Could not open PDF: {exc}")
+        raise SystemExit(1)
 
-    # Validate page range
-    if start < 1 or end > total_pages or start > end:
-        console.print(f"[red]Error:[/red] Invalid page range. PDF has {total_pages} pages.")
+    try:
+        total_pages = len(doc)
+
+        # Validate page range
+        if start < 1 or end > total_pages or start > end:
+            console.print(f"[red]Error:[/red] Invalid page range. PDF has {total_pages} pages.")
+            raise SystemExit(1)
+
+        console.print(f"[cyan]Extracting pages:[/cyan] {start} to {end} (of {total_pages})")
+
+        # Extract text with page markers so the model can anchor references
+        parts = []
+        for page_num in range(start - 1, end):
+            parts.append(f"\n\n[Page {page_num + 1}]\n{doc[page_num].get_text()}")
+        text = "".join(parts)
+    finally:
         doc.close()
-        return
-
-    console.print(f"[cyan]Extracting pages:[/cyan] {start} to {end} (of {total_pages})")
-
-    # Extract text
-    text = ""
-    for page_num in range(start - 1, end):
-        text += doc[page_num].get_text()
-
-    doc.close()
 
     word_count = len(text.split())
     console.print(f"[cyan]Extracted:[/cyan] {word_count:,} words")
@@ -228,9 +196,8 @@ def summarize(
         credentials_profile_name=profile,
         config=bedrock_config,
         model_kwargs={
-            # "temperature": 0.2,      # Low for factual summarization
-            "max_tokens": 64000,      # Longer summaries
-            # "top_p": 0.9,            # Focused sampling
+            # Note: temperature is deprecated for Opus 4.8+; omit it.
+            "max_tokens": 64000,  # Allow long summaries
         }
     )
 
@@ -301,32 +268,22 @@ Remember: Be as detailed and thorough as possible. Capture nuance. Do not abbrev
     # Get summary
     console.print("[cyan]Generating summary...[/cyan]")
 
-    with console.status("[bold green]Thinking..."):
-        response = llm.invoke(prompt)
-        summary = response.content
+    try:
+        with console.status("[bold green]Thinking..."):
+            response = llm.invoke(prompt)
+    except Exception as exc:
+        console.print(f"[red]Error:[/red] Bedrock request failed: {exc}")
+        console.print(
+            "[yellow]Hint:[/yellow] Check that your AWS credentials are valid and that "
+            "the selected model is enabled in the Bedrock console for this region."
+        )
+        raise SystemExit(1)
 
-    # Extract token usage from LangChain Bedrock response
-    input_tokens = "N/A"
-    output_tokens = "N/A"
+    # response.content can be a string or a list of content blocks depending on
+    # the langchain-aws version / whether extra blocks are present. Normalize it.
+    summary = _content_to_text(response.content)
 
-    # Check usage_metadata (newer LangChain versions)
-    if hasattr(response, "usage_metadata") and response.usage_metadata:
-        um = response.usage_metadata
-        input_tokens = getattr(um, "input_tokens", None) or um.get("input_tokens") if isinstance(um, dict) else None
-        output_tokens = getattr(um, "output_tokens", None) or um.get("output_tokens") if isinstance(um, dict) else None
-
-    # Check response_metadata.usage (Bedrock format)
-    if input_tokens is None or input_tokens == "N/A":
-        rm = response.response_metadata
-        usage = rm.get("usage", {})
-        input_tokens = usage.get("input_tokens") or usage.get("prompt_tokens")
-        output_tokens = usage.get("output_tokens") or usage.get("completion_tokens")
-
-        # Also check top-level keys
-        if not input_tokens:
-            input_tokens = rm.get("inputTokenCount") or rm.get("input_tokens")
-        if not output_tokens:
-            output_tokens = rm.get("outputTokenCount") or rm.get("output_tokens")
+    input_tokens, output_tokens = _extract_token_usage(response)
 
     # Final fallback - estimate from text length
     if not input_tokens:
@@ -357,7 +314,7 @@ Remember: Be as detailed and thorough as possible. Capture nuance. Do not abbrev
     result = f"# {chapter_title}\n\n*Pages {start}-{end}*\n\n{summary}\n\n{stats}"
 
     if output:
-        with open(output, 'w') as f:
+        with open(output, 'w', encoding='utf-8') as f:
             f.write(result)
         console.print(f"[green]✓[/green] Saved to: {output}")
     else:
